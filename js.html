@@ -1,0 +1,1476 @@
+<script>
+  /* ============================================================================
+   * STATE & INITIALIZATION
+   * ========================================================================== */
+  var APP = {
+    token: sessionStorage.getItem('hadirpro_token') || '',
+    deviceId: '',
+    data: null,
+    currentView: 'dashboard',
+    searchQuery: '',
+    gps: { lat: null, lng: null, accuracy: null, distance: null },
+    cameraStream: null,
+    selfieBase64: '',
+    reportData: null,
+    charts: { daily: null, division: null }
+  };
+
+  function getOrCreateDeviceId() {
+    var id = localStorage.getItem('hadirpro_device_id');
+    if (!id) {
+      id = 'DEV-' + Math.random().toString(36).substring(2, 10).toUpperCase() + '-' + Date.now().toString(36).toUpperCase();
+      localStorage.setItem('hadirpro_device_id', id);
+    }
+    return id;
+  }
+
+  function getDeviceInfo() {
+    return (navigator.platform || 'Web') + ' | ' + (navigator.userAgent || '').slice(0, 60);
+  }
+
+  function escapeHtml(str) {
+    return String(str === null || str === undefined ? '' : str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function getInitials(name) {
+    var parts = String(name || 'H').trim().split(/\s+/);
+    return ((parts[0] ? parts[0][0] : '') + (parts[1] ? parts[1][0] : '')).toUpperCase() || 'H';
+  }
+
+  function formatDisplayDate(iso) {
+    if (!iso) return '-';
+    var parts = String(iso).split('-');
+    if (parts.length !== 3) return iso;
+    var months = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
+    var mIdx = parseInt(parts[1], 10) - 1;
+    return parts[2] + ' ' + (months[mIdx] || parts[1]) + ' ' + parts[0];
+  }
+
+  function showToast(msg, type) {
+    var wrap = document.getElementById('toast-wrap');
+    var el = document.createElement('div');
+    el.className = 'toast' + (type ? ' ' + type : '');
+    el.textContent = msg;
+    wrap.appendChild(el);
+    setTimeout(function () {
+      if (el.parentNode) el.parentNode.removeChild(el);
+    }, 4200);
+  }
+
+  function setButtonLoading(btn, isLoading, textIdle) {
+    if (!btn) return;
+    if (isLoading) {
+      btn.dataset.idle = btn.innerHTML;
+      btn.disabled = true;
+      btn.innerHTML = '<span class="spinner"></span> Memproses...';
+    } else {
+      btn.disabled = false;
+      btn.innerHTML = textIdle || btn.dataset.idle || 'Selesai';
+    }
+  }
+
+  function callServer(fnName) {
+    var args = Array.prototype.slice.call(arguments, 1);
+    return new Promise(function (resolve, reject) {
+      var runner = google.script.run
+        .withSuccessHandler(function (res) { resolve(res); })
+        .withFailureHandler(function (err) {
+          var msg = (err && err.message) ? err.message : String(err || 'Terjadi kesalahan server.');
+          if (msg.indexOf('Sesi') !== -1 && APP.token) {
+            APP.token = '';
+            sessionStorage.removeItem('hadirpro_token');
+            showLoginView();
+          }
+          reject(new Error(msg));
+        });
+      runner[fnName].apply(runner, args);
+    });
+  }
+
+  document.addEventListener('DOMContentLoaded', function () {
+    APP.deviceId = getOrCreateDeviceId();
+    var devBadge = document.getElementById('login-device-badge');
+    if (devBadge) devBadge.textContent = 'Device ID: ' + APP.deviceId;
+
+    // Live clock
+    setInterval(function () {
+      var now = new Date();
+      var el = document.getElementById('live-clock-text');
+      if (el) {
+        el.textContent = now.toLocaleTimeString('id-ID', { hour12: false });
+      }
+    }, 1000);
+
+    // Auto-refresh Live Monitoring tiap 30 detik saat berada di Dashboard
+    setInterval(function () {
+      if (APP.token && APP.currentView === 'dashboard') {
+        refreshBootstrap();
+      }
+    }, 30000);
+
+    // Shortcut Cmd+F / Ctrl+F ke search box
+    document.addEventListener('keydown', function (e) {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'f') {
+        if (!document.getElementById('app-shell').classList.contains('hidden')) {
+          e.preventDefault();
+          var inp = document.getElementById('global-search');
+          if (inp) inp.focus();
+        }
+      }
+    });
+
+    // Set default month & dates
+    var todayIso = new Date().toISOString().slice(0, 10);
+    var repMonth = document.getElementById('rep-month');
+    if (repMonth) repMonth.value = todayIso.slice(0, 7);
+    var reqMulai = document.getElementById('req-mulai');
+    var reqSelesai = document.getElementById('req-selesai');
+    if (reqMulai) reqMulai.value = todayIso;
+    if (reqSelesai) reqSelesai.value = todayIso;
+
+    if (APP.token) {
+      refreshBootstrap();
+    }
+  });
+
+  /* ============================================================================
+   * AUTHENTICATION
+   * ========================================================================== */
+  function fillDemoLogin(nik, pin) {
+    document.getElementById('login-identifier').value = nik;
+    document.getElementById('login-pin').value = pin;
+  }
+
+  function handleLogin(e) {
+    e.preventDefault();
+    var btn = document.getElementById('login-btn');
+    var identifier = document.getElementById('login-identifier').value.trim();
+    var pin = document.getElementById('login-pin').value.trim();
+    setButtonLoading(btn, true);
+
+    callServer('loginUser', identifier, pin, APP.deviceId, getDeviceInfo())
+      .then(function (res) {
+        setButtonLoading(btn, false, 'Masuk ke HadirPro');
+        if (!res.success) {
+          showToast(res.message || 'Login gagal.', 'error');
+          return;
+        }
+        APP.token = res.token;
+        sessionStorage.setItem('hadirpro_token', res.token);
+        showToast('Selamat datang, ' + res.user.nama + '!');
+        refreshBootstrap();
+      })
+      .catch(function (err) {
+        setButtonLoading(btn, false, 'Masuk ke HadirPro');
+        showToast(err.message, 'error');
+      });
+  }
+
+  function handleLogout() {
+    stopCamera();
+    var tok = APP.token;
+    APP.token = '';
+    sessionStorage.removeItem('hadirpro_token');
+    showLoginView();
+    if (tok) {
+      callServer('logoutUser', tok, getDeviceInfo()).catch(function () { });
+    }
+  }
+
+  function showLoginView() {
+    document.getElementById('app-shell').classList.add('hidden');
+    document.getElementById('login-view').classList.remove('hidden');
+  }
+
+  function showAppShell() {
+    document.getElementById('login-view').classList.add('hidden');
+    document.getElementById('app-shell').classList.remove('hidden');
+  }
+
+  /* ============================================================================
+   * BOOTSTRAP & NAVIGATION
+   * ========================================================================== */
+  function refreshBootstrap() {
+    return callServer('getAppBootstrap', APP.token)
+      .then(function (res) {
+        APP.data = res;
+        showAppShell();
+        applyRoleVisibility();
+        renderAll();
+      })
+      .catch(function (err) {
+        showToast(err.message, 'error');
+        if (!APP.data) showLoginView();
+      });
+  }
+
+  function applyRoleVisibility() {
+    var isAdmin = APP.data && String(APP.data.user.role).toLowerCase() === 'admin';
+    var els = document.querySelectorAll('.admin-only');
+    els.forEach(function (el) {
+      if (isAdmin) el.classList.remove('hidden');
+      else el.classList.add('hidden');
+    });
+  }
+
+  function toggleSidebar(open) {
+    var sb = document.getElementById('sidebar');
+    var ov = document.getElementById('sidebar-overlay');
+    if (open) {
+      sb.classList.add('open');
+      ov.classList.add('open');
+    } else {
+      sb.classList.remove('open');
+      ov.classList.remove('open');
+    }
+  }
+
+  function navigateTo(view) {
+    APP.currentView = view;
+    toggleSidebar(false);
+
+    document.querySelectorAll('.view-section').forEach(function (sec) {
+      sec.classList.add('hidden');
+    });
+    var target = document.getElementById('view-' + view);
+    if (target) target.classList.remove('hidden');
+
+    document.querySelectorAll('.nav-item').forEach(function (b) {
+      b.classList.toggle('active', b.dataset.view === view);
+    });
+    document.querySelectorAll('.mob-nav-btn').forEach(function (b) {
+      b.classList.toggle('active', b.dataset.view === view);
+    });
+
+    if (view === 'dashboard' && APP.token) {
+      refreshBootstrap();
+    } else if (view === 'absensi') {
+      refreshGps();
+      updateAbsensiPanel();
+    } else {
+      stopCamera();
+    }
+
+    if (view === 'analytics') {
+      loadMonthlyReport();
+    }
+  }
+
+  function handleGlobalSearch(val) {
+    APP.searchQuery = String(val || '').trim().toLowerCase();
+    renderAll();
+  }
+
+  /* ============================================================================
+   * RENDERING SEMUA MODUL
+   * ========================================================================== */
+  function renderAll() {
+    if (!APP.data) return;
+    renderTopAndSidebar();
+    renderDashboard();
+    updateAbsensiPanel();
+    renderScheduleView();
+    renderMembersView();
+    renderRequestsView();
+    renderNotificationsView();
+    renderSettingsView();
+    renderAuditView();
+  }
+
+  function renderTopAndSidebar() {
+    var d = APP.data;
+    var u = d.user;
+    document.getElementById('sb-user-name').textContent = u.nama;
+    document.getElementById('sb-user-role').textContent = u.role + ' • ' + u.nik;
+    document.getElementById('top-user-name').textContent = u.nama;
+    document.getElementById('top-user-nik').textContent = u.nik;
+    document.getElementById('top-avatar').textContent = getInitials(u.nama);
+
+    var unread = (d.notifications || []).filter(function (n) { return String(n.dibaca).toUpperCase() !== 'TRUE'; }).length;
+    document.getElementById('nav-badge-notif').textContent = unread;
+
+    var pendingReq = (d.requests || []).filter(function (r) { return r.status === 'Pending'; }).length;
+    var reqBadge = document.getElementById('nav-badge-req');
+    if (pendingReq > 0) {
+      reqBadge.textContent = pendingReq;
+      reqBadge.classList.remove('hidden');
+    } else {
+      reqBadge.classList.add('hidden');
+    }
+
+    var absenBadge = document.getElementById('nav-badge-absen');
+    if (!d.todayRecord) absenBadge.classList.remove('hidden');
+    else absenBadge.classList.add('hidden');
+  }
+
+  function statusBadgeHtml(status) {
+    var s = String(status || '');
+    if (s === 'Hadir Tepat Waktu' || s === 'Disetujui' || s === 'On Time') {
+      return '<span class="badge badge-mint">' + escapeHtml(s) + '</span>';
+    }
+    if (s.indexOf('Terlambat') !== -1 || s === 'Pending') {
+      return '<span class="badge badge-amber">' + escapeHtml(s) + '</span>';
+    }
+    if (s === 'Pulang Cepat' || s === 'Ditolak' || s === 'Belum Absen') {
+      return '<span class="badge badge-danger">' + escapeHtml(s) + '</span>';
+    }
+    return '<span class="badge badge-info">' + escapeHtml(s) + '</span>';
+  }
+
+  function renderDashboard() {
+    var d = APP.data;
+    var u = d.user;
+    var st = d.userStats;
+    var branch = (d.branches || []).filter(function (b) { return b.id === u.cabang_id; })[0];
+    var shift = (d.shifts || []).filter(function (s) { return s.id === u.shift_id; })[0];
+
+    document.getElementById('dash-avatar').textContent = getInitials(u.nama);
+    document.getElementById('dash-name').textContent = u.nama;
+    document.getElementById('dash-role-pill').textContent = u.role + ' • ' + u.status_kontrak;
+    document.getElementById('dash-jabatan').textContent = u.jabatan;
+    document.getElementById('dash-telepon').textContent = u.telepon || '-';
+    document.getElementById('dash-email').textContent = u.email;
+    document.getElementById('dash-divisi-cabang').textContent = u.divisi + ' / ' + (branch ? branch.nama_cabang : '-');
+
+    document.getElementById('stat-total-att').textContent = st.totalAttendance;
+    document.getElementById('stat-avg-in').textContent = st.avgCheckIn;
+    document.getElementById('stat-avg-out').textContent = st.avgCheckOut;
+    document.getElementById('stat-kuota-cuti').textContent = st.kuotaCuti + ' Hari';
+
+    var todayBadge = document.getElementById('dash-today-badge');
+    if (d.todayHoliday) {
+      todayBadge.className = 'badge badge-info';
+      todayBadge.textContent = 'Libur: ' + d.todayHoliday.nama_libur;
+    } else if (d.todayRecord) {
+      todayBadge.className = 'badge badge-mint';
+      todayBadge.textContent = 'Hari Ini: ' + d.todayRecord.status + ' (' + d.todayRecord.jam_masuk + ')';
+    } else {
+      todayBadge.className = 'badge badge-amber';
+      todayBadge.textContent = 'Belum Absen Hari Ini';
+    }
+
+    // Reminder banner
+    var remTitle = document.getElementById('reminder-title');
+    var remDesc = document.getElementById('reminder-desc');
+    var shiftText = shift ? shift.nama_shift + ' (' + shift.jam_masuk + ' - ' + shift.jam_pulang + ')' : 'Reguler';
+    if (!d.todayRecord) {
+      remTitle.textContent = 'Pengingat Absen Masuk • ' + shiftText;
+      remDesc.textContent = 'Anda belum melakukan Clock-In hari ini. Pengingat masuk: ' + (d.settings.reminder_masuk || '07:45') + '.';
+    } else if (!d.todayRecord.jam_pulang) {
+      remTitle.textContent = 'Sudah Clock-In pukul ' + d.todayRecord.jam_masuk + ' • ' + shiftText;
+      remDesc.textContent = 'Jangan lupa melakukan Clock-Out saat pulang. Jadwal pulang: ' + (shift ? shift.jam_pulang : (d.settings.reminder_pulang || '17:00')) + '.';
+    } else {
+      remTitle.textContent = 'Absensi Hari Ini Lengkap ✓';
+      remDesc.textContent = 'Masuk ' + d.todayRecord.jam_masuk + ' • Pulang ' + d.todayRecord.jam_pulang + ' (' + d.todayRecord.status + ').';
+    }
+
+    // Real-time monitoring (Admin)
+    if (String(u.role).toLowerCase() === 'admin') {
+      var s = d.realtimeSummary;
+      document.getElementById('rt-hadir').textContent = s.hadir_tepat;
+      document.getElementById('rt-terlambat').textContent = s.terlambat;
+      document.getElementById('rt-izin').textContent = s.izin_cuti_sakit;
+      document.getElementById('rt-belum').textContent = s.belum_absen;
+      renderRealtimeTable();
+    }
+
+    // Attendance History Cards (Findez layout)
+    var q = APP.searchQuery;
+    var list = (d.myAttendance || []).filter(function (a) {
+      if (!q) return true;
+      return (a.tanggal + ' ' + a.status + ' ' + (a.catatan || '')).toLowerCase().indexOf(q) !== -1;
+    }).slice(0, 12);
+
+    var grid = document.getElementById('dash-history-grid');
+    if (!list.length) {
+      grid.innerHTML = '<div class="empty-state" style="grid-column:1/-1;">Belum ada riwayat absensi yang cocok.</div>';
+      return;
+    }
+
+    grid.innerHTML = list.map(function (a) {
+      var selfieLink = a.foto_masuk_url
+        ? '<a href="' + escapeHtml(a.foto_masuk_url) + '" target="_blank">📷 Selfie</a>'
+        : '<span>-</span>';
+      var distText = a.jarak_masuk_m !== '' ? a.jarak_masuk_m + 'm dari kantor' : 'GPS Tercatat';
+      return (
+        '<div class="history-card">' +
+        '<div class="history-card-top">' +
+        '<div class="history-date">🕒 ' + formatDisplayDate(a.tanggal) + '</div>' +
+        statusBadgeHtml(a.status) +
+        '</div>' +
+        '<div class="history-times">' +
+        '<div>' +
+        '<div class="meta-label">Check In Time</div>' +
+        '<div class="history-time-val">' + escapeHtml(a.jam_masuk || '--:--') + '</div>' +
+        '</div>' +
+        '<div>' +
+        '<div class="meta-label">Check Out Time</div>' +
+        '<div class="history-time-val">' + escapeHtml(a.jam_pulang || '--:--') + '</div>' +
+        '</div>' +
+        '</div>' +
+        '<div class="history-foot">' +
+        '<span>📍 ' + escapeHtml(distText) + '</span>' +
+        selfieLink +
+        '</div>' +
+        '</div>'
+      );
+    }).join('');
+  }
+
+  function renderRealtimeTable() {
+    if (!APP.data) return;
+    var filter = document.getElementById('rt-status-filter').value;
+    var q = APP.searchQuery;
+    var rows = (APP.data.realtimeList || []).filter(function (r) {
+      if (filter === 'IzinCuti') {
+        if (r.status !== 'Izin' && r.status !== 'Sakit' && r.status !== 'Cuti Tahunan') return false;
+      } else if (filter !== 'ALL') {
+        if (r.status.indexOf(filter) === -1) return false;
+      }
+      if (q) {
+        return (r.nama + ' ' + r.nik + ' ' + r.divisi + ' ' + r.cabang).toLowerCase().indexOf(q) !== -1;
+      }
+      return true;
+    });
+
+    var tbody = document.getElementById('rt-table-body');
+    if (!rows.length) {
+      tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--text-secondary);">Tidak ada data karyawan sesuai filter.</td></tr>';
+      return;
+    }
+    tbody.innerHTML = rows.map(function (r) {
+      var anomali = r.flag_anomali && r.flag_anomali !== 'Normal'
+        ? '<div style="font-size:11px;color:var(--amber);">⚠ ' + escapeHtml(r.flag_anomali) + '</div>' : '';
+      return (
+        '<tr>' +
+        '<td><strong>' + escapeHtml(r.nama) + '</strong><div style="font-size:11.5px;color:var(--text-secondary);">' + escapeHtml(r.nik) + ' • ' + escapeHtml(r.jabatan) + '</div></td>' +
+        '<td>' + escapeHtml(r.divisi) + '<div style="font-size:11.5px;color:var(--text-secondary);">' + escapeHtml(r.cabang) + '</div></td>' +
+        '<td style="font-size:12px;">' + escapeHtml(r.shift) + '</td>' +
+        '<td><strong>' + escapeHtml(r.jam_masuk) + '</strong>' + (r.jarak_masuk_m !== '' ? '<div style="font-size:11px;color:var(--text-secondary);">' + r.jarak_masuk_m + 'm</div>' : '') + '</td>' +
+        '<td><strong>' + escapeHtml(r.jam_pulang) + '</strong></td>' +
+        '<td>' + statusBadgeHtml(r.status) + anomali + '</td>' +
+        '</tr>'
+      );
+    }).join('');
+  }
+
+  /* ============================================================================
+   * ABSENSI HARIAN: KAMERA SELFIE & GPS GEOFENCING
+   * ========================================================================== */
+  function getUserBranch() {
+    if (!APP.data || !APP.data.branches || !APP.data.branches.length) return null;
+    var cid = String(APP.data.user.cabang_id || '').trim();
+    return APP.data.branches.filter(function (b) { return String(b.id || '').trim() === cid; })[0] || APP.data.branches[0];
+  }
+
+  function getUserShift() {
+    if (!APP.data || !APP.data.shifts || !APP.data.shifts.length) return null;
+    var sid = String(APP.data.user.shift_id || '').trim();
+    return APP.data.shifts.filter(function (s) { return String(s.id || '').trim() === sid; })[0] || APP.data.shifts[0];
+  }
+
+  function updateAbsensiPanel() {
+    if (!APP.data) return;
+    var rec = APP.data.todayRecord;
+    var branch = getUserBranch();
+    var shift = getUserShift();
+
+    document.getElementById('absen-shift-badge').textContent =
+      'Shift: ' + (shift ? shift.nama_shift + ' (' + shift.jam_masuk + '–' + shift.jam_pulang + ')' : '-');
+    document.getElementById('gps-branch-name').textContent =
+      'Cabang: ' + (branch ? branch.nama_cabang + ' (Radius ' + branch.radius_meter + 'm)' : 'Belum ada data cabang');
+
+    document.getElementById('btn-clock-in').disabled = !!rec;
+    document.getElementById('btn-break-start').disabled = !rec || !!rec.jam_istirahat_mulai || !!rec.jam_pulang;
+    document.getElementById('btn-break-end').disabled = !rec || !rec.jam_istirahat_mulai || !!rec.jam_istirahat_selesai || !!rec.jam_pulang;
+    document.getElementById('btn-clock-out').disabled = !rec || !!rec.jam_pulang;
+
+    var sumEl = document.getElementById('absen-today-summary');
+    if (!rec) {
+      sumEl.innerHTML = 'Status Hari Ini: <strong>Belum Clock-In</strong>. Ambil foto selfie &amp; pastikan GPS berada di radius kantor.';
+    } else {
+      sumEl.innerHTML =
+        'Masuk: <strong>' + escapeHtml(rec.jam_masuk) + '</strong> | ' +
+        'Istirahat: <strong>' + escapeHtml(rec.jam_istirahat_mulai || '-') + ' s/d ' + escapeHtml(rec.jam_istirahat_selesai || '-') + '</strong> | ' +
+        'Pulang: <strong>' + escapeHtml(rec.jam_pulang || '-') + '</strong> | ' +
+        'Status: ' + statusBadgeHtml(rec.status);
+    }
+  }
+
+  function haversineClient(lat1, lon1, lat2, lon2) {
+    var R = 6371000;
+    var toRad = Math.PI / 180;
+    var dLat = (lat2 - lat1) * toRad;
+    var dLon = (lon2 - lon1) * toRad;
+    var a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+      Math.cos(lat1 * toRad) * Math.cos(lat2 * toRad) *
+      Math.sin(dLon / 2) * Math.sin(dLon / 2);
+    return Math.round(R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)));
+  }
+
+  function refreshGps() {
+    var badge = document.getElementById('gps-radius-badge');
+    if (!navigator.geolocation) {
+      badge.className = 'badge badge-danger';
+      badge.textContent = 'GPS Tidak Didukung';
+      return;
+    }
+    badge.className = 'badge badge-amber';
+    badge.textContent = 'Mencari sinyal GPS...';
+
+    function onGpsSuccess(pos) {
+      APP.gps.lat = pos.coords.latitude;
+      APP.gps.lng = pos.coords.longitude;
+      APP.gps.accuracy = Math.round(pos.coords.accuracy || 0);
+
+      document.getElementById('gps-coords').textContent = APP.gps.lat.toFixed(6) + ', ' + APP.gps.lng.toFixed(6);
+      document.getElementById('gps-accuracy').textContent = '±' + APP.gps.accuracy + ' meter';
+
+      var branch = getUserBranch();
+      if (branch) {
+        document.getElementById('gps-branch-name').textContent =
+          'Cabang: ' + branch.nama_cabang + ' (Radius ' + branch.radius_meter + 'm)';
+        var dist = haversineClient(APP.gps.lat, APP.gps.lng, Number(branch.latitude), Number(branch.longitude));
+        APP.gps.distance = dist;
+        document.getElementById('gps-distance').textContent = dist + ' meter (maks ' + branch.radius_meter + 'm)';
+
+        var enforceGeo = APP.data && APP.data.settings && APP.data.settings.enforce_geofence === 'true';
+        if (dist <= Number(branch.radius_meter)) {
+          badge.className = 'badge badge-mint';
+          badge.textContent = 'Dalam Radius Kantor ✓';
+        } else if (!enforceGeo) {
+          badge.className = 'badge badge-info';
+          badge.textContent = 'Di Luar Radius (Mode WFA Aktif)';
+        } else {
+          badge.className = 'badge badge-danger';
+          badge.textContent = 'Di Luar Radius (' + dist + 'm)';
+        }
+      } else {
+        document.getElementById('gps-distance').textContent = 'Cabang kantor belum tersedia';
+        badge.className = 'badge badge-info';
+        badge.textContent = 'GPS Aktif ✓';
+      }
+    }
+
+    function onGpsFinalError(err) {
+      badge.className = 'badge badge-danger';
+      badge.textContent = 'Izin GPS Ditolak / Timeout';
+      showToast('Gagal membaca GPS: ' + err.message, 'warning');
+    }
+
+    navigator.geolocation.getCurrentPosition(
+      onGpsSuccess,
+      function (err) {
+        // Fallback akurasi standar (Wi-Fi/IP) jika GPS high-accuracy timeout di laptop/ruangan tertutup
+        if (err && (err.code === 2 || err.code === 3)) {
+          navigator.geolocation.getCurrentPosition(
+            onGpsSuccess,
+            onGpsFinalError,
+            { enableHighAccuracy: false, timeout: 10000, maximumAge: 60000 }
+          );
+          return;
+        }
+        onGpsFinalError(err);
+      },
+      { enableHighAccuracy: true, timeout: 8000, maximumAge: 15000 }
+    );
+  }
+
+  function startCamera() {
+    var statusEl = document.getElementById('camera-status-text');
+    var fallbackInput = document.getElementById('selfie-fallback-input');
+
+    function onStreamReady(stream) {
+      APP.cameraStream = stream;
+      var video = document.getElementById('camera-video');
+      video.srcObject = stream;
+      video.classList.remove('hidden');
+      document.getElementById('camera-placeholder').classList.add('hidden');
+      document.getElementById('selfie-preview').classList.add('hidden');
+      document.getElementById('btn-capture').classList.remove('hidden');
+      document.getElementById('btn-retake').classList.add('hidden');
+    }
+
+    function onCameraBlocked(err) {
+      var errName = err && err.name ? err.name : 'Blocked';
+      var reason = 'Kamera live diblokir oleh sandbox iframe Google Apps Script atau izin browser (' + errName + ').';
+      if (errName === 'NotFoundError' || errName === 'DevicesNotFoundError') {
+        reason = 'Perangkat tidak memiliki webcam aktif (' + errName + ').';
+      } else if (errName === 'NotReadableError' || errName === 'TrackStartError') {
+        reason = 'Kamera sedang digunakan oleh aplikasi lain (' + errName + ').';
+      }
+      if (statusEl) {
+        statusEl.innerHTML = escapeHtml(reason) + '<br><span style="color:var(--mint);">Gunakan tombol <strong>Buka Kamera HP / Pilih Foto</strong> di bawah ini.</span>';
+      }
+      showToast(reason + ' Membuka mode kamera perangkat...', 'warning');
+      if (fallbackInput) {
+        try { fallbackInput.click(); } catch (e) { }
+      }
+    }
+
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      onCameraBlocked({ name: 'MediaDevicesUnsupported' });
+      return;
+    }
+
+    navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } }, audio: false })
+      .then(onStreamReady)
+      .catch(function (err) {
+        // Coba constraint paling sederhana jika webcam laptop menolak facingMode/resolusi
+        if (err && (err.name === 'OverconstrainedError' || err.name === 'ConstraintNotSatisfiedError')) {
+          return navigator.mediaDevices.getUserMedia({ video: true, audio: false })
+            .then(onStreamReady)
+            .catch(onCameraBlocked);
+        }
+        onCameraBlocked(err);
+      });
+  }
+
+  function stopCamera() {
+    if (APP.cameraStream) {
+      APP.cameraStream.getTracks().forEach(function (t) { t.stop(); });
+      APP.cameraStream = null;
+    }
+  }
+
+  function captureSelfie() {
+    var video = document.getElementById('camera-video');
+    var canvas = document.getElementById('camera-canvas');
+    var w = video.videoWidth || 640;
+    var h = video.videoHeight || 480;
+    var maxW = 640;
+    if (w > maxW) {
+      h = Math.round((h * maxW) / w);
+      w = maxW;
+    }
+    canvas.width = w;
+    canvas.height = h;
+    var ctx = canvas.getContext('2d');
+    ctx.drawImage(video, 0, 0, w, h);
+    APP.selfieBase64 = canvas.toDataURL('image/jpeg', 0.72);
+
+    var img = document.getElementById('selfie-preview');
+    img.src = APP.selfieBase64;
+    img.classList.remove('hidden', 'no-mirror');
+    video.classList.add('hidden');
+    document.getElementById('btn-capture').classList.add('hidden');
+    document.getElementById('btn-retake').classList.remove('hidden');
+    stopCamera();
+    showToast('Foto selfie berhasil diambil.');
+  }
+
+  function retakeSelfie() {
+    APP.selfieBase64 = '';
+    startCamera();
+  }
+
+  function handleSelfieFallbackFile(e) {
+    var file = e.target.files[0];
+    if (!file) return;
+    var reader = new FileReader();
+    reader.onload = function (ev) {
+      var imgObj = new Image();
+      imgObj.onload = function () {
+        var canvas = document.getElementById('camera-canvas');
+        var maxW = 640;
+        var w = imgObj.width;
+        var h = imgObj.height;
+        if (w > maxW) {
+          h = Math.round((h * maxW) / w);
+          w = maxW;
+        }
+        canvas.width = w;
+        canvas.height = h;
+        canvas.getContext('2d').drawImage(imgObj, 0, 0, w, h);
+        APP.selfieBase64 = canvas.toDataURL('image/jpeg', 0.72);
+
+        var preview = document.getElementById('selfie-preview');
+        preview.src = APP.selfieBase64;
+        preview.classList.remove('hidden');
+        preview.classList.add('no-mirror');
+        document.getElementById('camera-placeholder').classList.add('hidden');
+        document.getElementById('camera-video').classList.add('hidden');
+        document.getElementById('btn-retake').classList.remove('hidden');
+        stopCamera();
+        showToast('Foto selfie siap dikirim.');
+      };
+      imgObj.src = ev.target.result;
+    };
+    reader.readAsDataURL(file);
+  }
+
+  function doAttendance(action) {
+    var btnMap = {
+      clock_in: document.getElementById('btn-clock-in'),
+      clock_out: document.getElementById('btn-clock-out'),
+      break_start: document.getElementById('btn-break-start'),
+      break_end: document.getElementById('btn-break-end')
+    };
+    var btn = btnMap[action];
+    var idleText = btn.innerHTML;
+
+    if ((action === 'clock_in' || action === 'clock_out') && APP.data.settings.enforce_selfie === 'true' && !APP.selfieBase64) {
+      showToast('Silakan ambil foto selfie terlebih dahulu sebelum absen.', 'warning');
+      return;
+    }
+    if ((action === 'clock_in' || action === 'clock_out') && APP.data.settings.enforce_geofence === 'true' && APP.gps.lat === null) {
+      showToast('Lokasi GPS belum terdeteksi. Klik "Perbarui Lokasi GPS" dan izinkan akses lokasi.', 'warning');
+      refreshGps();
+      return;
+    }
+
+    setButtonLoading(btn, true);
+    var payload = {
+      action: action,
+      lat: APP.gps.lat,
+      lng: APP.gps.lng,
+      accuracy: APP.gps.accuracy,
+      selfieBase64: (action === 'clock_in' || action === 'clock_out') ? APP.selfieBase64 : '',
+      catatan: document.getElementById('absen-catatan').value.trim(),
+      deviceId: APP.deviceId,
+      deviceInfo: getDeviceInfo()
+    };
+
+    callServer('submitAttendance', APP.token, payload)
+      .then(function (res) {
+        setButtonLoading(btn, false, idleText);
+        showToast(res.message);
+        APP.selfieBase64 = '';
+        document.getElementById('absen-catatan').value = '';
+        document.getElementById('selfie-preview').classList.add('hidden');
+        document.getElementById('camera-placeholder').classList.remove('hidden');
+        document.getElementById('btn-retake').classList.add('hidden');
+        refreshBootstrap();
+      })
+      .catch(function (err) {
+        setButtonLoading(btn, false, idleText);
+        showToast(err.message, 'error');
+      });
+  }
+
+  /* ============================================================================
+   * ANALYTICS, REKAP BULANAN, EKSPOR EXCEL (.XLSX) & PDF
+   * ========================================================================== */
+  function loadMonthlyReport() {
+    if (!APP.data) return;
+    var divSelect = document.getElementById('rep-divisi');
+    if (divSelect.options.length <= 1) {
+      var divs = [];
+      (APP.data.employees || []).forEach(function (e) {
+        if (e.divisi && divs.indexOf(e.divisi) === -1) divs.push(e.divisi);
+      });
+      divs.sort().forEach(function (dv) {
+        var opt = document.createElement('option');
+        opt.value = dv;
+        opt.textContent = dv;
+        divSelect.appendChild(opt);
+      });
+    }
+
+    var monthStr = document.getElementById('rep-month').value;
+    var divFilter = divSelect.value;
+
+    callServer('getMonthlyReport', APP.token, monthStr, divFilter)
+      .then(function (res) {
+        APP.reportData = res;
+        renderReportTable(res.rows);
+        renderReportCharts(res);
+      })
+      .catch(function (err) {
+        showToast(err.message, 'error');
+      });
+  }
+
+  function renderReportTable(rows) {
+    var tbody = document.getElementById('report-table-body');
+    if (!rows || !rows.length) {
+      tbody.innerHTML = '<tr><td colspan="11" style="text-align:center;color:var(--text-secondary);">Tidak ada data absensi pada periode ini.</td></tr>';
+      return;
+    }
+    tbody.innerHTML = rows.map(function (r) {
+      var pctClass = r.persentase_kehadiran >= 90 ? 'badge-mint' : (r.persentase_kehadiran >= 75 ? 'badge-amber' : 'badge-danger');
+      return (
+        '<tr>' +
+        '<td>' + escapeHtml(r.nik) + '</td>' +
+        '<td><strong>' + escapeHtml(r.nama) + '</strong><div style="font-size:11px;color:var(--text-secondary);">' + escapeHtml(r.jabatan) + '</div></td>' +
+        '<td>' + escapeHtml(r.divisi) + '</td>' +
+        '<td><strong>' + r.total_hadir + '</strong> / ' + r.hari_kerja + '</td>' +
+        '<td>' + r.hadir_tepat + '</td>' +
+        '<td>' + r.terlambat_kali + 'x <span style="color:var(--text-secondary);">(' + r.total_menit_terlambat + 'm)</span></td>' +
+        '<td>' + r.pulang_cepat_kali + 'x</td>' +
+        '<td>' + r.izin_sakit_cuti_hari + ' hr</td>' +
+        '<td>' + r.total_jam_kerja + ' jam</td>' +
+        '<td>' + r.total_jam_lembur + ' jam</td>' +
+        '<td><span class="badge ' + pctClass + '">' + r.persentase_kehadiran + '%</span></td>' +
+        '</tr>'
+      );
+    }).join('');
+  }
+
+  function renderReportCharts(res) {
+    if (typeof Chart === 'undefined') return;
+    if (APP.charts.daily) APP.charts.daily.destroy();
+    if (APP.charts.division) APP.charts.division.destroy();
+
+    var ctx1 = document.getElementById('chart-daily').getContext('2d');
+    APP.charts.daily = new Chart(ctx1, {
+      type: 'bar',
+      data: {
+        labels: res.dailyTrend.map(function (d) { return d.tanggal.slice(5); }),
+        datasets: [
+          { label: 'Tepat Waktu', data: res.dailyTrend.map(function (d) { return d.tepat; }), backgroundColor: '#2EE59D', borderRadius: 4 },
+          { label: 'Terlambat', data: res.dailyTrend.map(function (d) { return d.terlambat; }), backgroundColor: '#EAB308', borderRadius: 4 },
+          { label: 'Pulang Cepat', data: res.dailyTrend.map(function (d) { return d.pulang_cepat; }), backgroundColor: '#F43F5E', borderRadius: 4 }
+        ]
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        plugins: { legend: { labels: { color: '#9CA3AF' } } },
+        scales: {
+          x: { stacked: true, ticks: { color: '#9CA3AF' }, grid: { color: 'rgba(255,255,255,0.04)' } },
+          y: { stacked: true, beginAtZero: true, ticks: { color: '#9CA3AF', stepSize: 1 }, grid: { color: 'rgba(255,255,255,0.04)' } }
+        }
+      }
+    });
+
+    var ctx2 = document.getElementById('chart-division').getContext('2d');
+    APP.charts.division = new Chart(ctx2, {
+      type: 'bar',
+      data: {
+        labels: res.divisionSummary.map(function (d) { return d.divisi; }),
+        datasets: [
+          { label: 'Kehadiran (%)', data: res.divisionSummary.map(function (d) { return d.avg_kehadiran; }), backgroundColor: 'rgba(46, 229, 157, 0.75)', borderRadius: 6 }
+        ]
+      },
+      options: {
+        indexAxis: 'y',
+        responsive: true,
+        maintainAspectRatio: false,
+        plugins: { legend: { display: false } },
+        scales: {
+          x: { max: 100, beginAtZero: true, ticks: { color: '#9CA3AF' }, grid: { color: 'rgba(255,255,255,0.04)' } },
+          y: { ticks: { color: '#F3F4F6' }, grid: { display: false } }
+        }
+      }
+    });
+  }
+
+  function exportExcelReport() {
+    if (!APP.reportData || !APP.reportData.rows.length) {
+      showToast('Tidak ada data untuk diekspor.', 'warning');
+      return;
+    }
+    var exportRows = APP.reportData.rows.map(function (r, i) {
+      return {
+        No: i + 1,
+        NIK: r.nik,
+        Nama: r.nama,
+        Jabatan: r.jabatan,
+        Divisi: r.divisi,
+        Hari_Kerja: r.hari_kerja,
+        Total_Hadir: r.total_hadir,
+        Hadir_Tepat_Waktu: r.hadir_tepat,
+        Terlambat_Kali: r.terlambat_kali,
+        Akumulasi_Terlambat_Menit: r.total_menit_terlambat,
+        Pulang_Cepat_Kali: r.pulang_cepat_kali,
+        Izin_Sakit_Cuti_Hari: r.izin_sakit_cuti_hari,
+        Total_Jam_Kerja: r.total_jam_kerja,
+        Total_Jam_Lembur: r.total_jam_lembur,
+        Persentase_Kehadiran: r.persentase_kehadiran + '%'
+      };
+    });
+
+    var filename = 'Rekap_Absensi_HadirPro_' + APP.reportData.month + '.xlsx';
+    if (typeof XLSX !== 'undefined') {
+      var ws = XLSX.utils.json_to_sheet(exportRows);
+      var wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, ws, 'Rekap Payroll');
+      XLSX.writeFile(wb, filename);
+      showToast('File Excel (.xlsx) berhasil diunduh.');
+    } else {
+      // Fallback CSV jika CDN terblokir
+      var keys = Object.keys(exportRows[0]);
+      var csv = [keys.join(',')].concat(exportRows.map(function (row) {
+        return keys.map(function (k) { return '"' + String(row[k]).replace(/"/g, '""') + '"'; }).join(',');
+      })).join('\n');
+      var blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+      var a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = filename.replace('.xlsx', '.csv');
+      a.click();
+      showToast('File CSV berhasil diunduh.');
+    }
+  }
+
+  function exportPdfReport() {
+    var btn = document.getElementById('btn-export-pdf');
+    var monthStr = document.getElementById('rep-month').value;
+    var divFilter = document.getElementById('rep-divisi').value;
+    setButtonLoading(btn, true);
+
+    callServer('exportMonthlyReportPdf', APP.token, monthStr, divFilter)
+      .then(function (res) {
+        setButtonLoading(btn, false, '📄 Ekspor PDF');
+        var byteChars = atob(res.base64);
+        var byteNumbers = new Array(byteChars.length);
+        for (var i = 0; i < byteChars.length; i++) {
+          byteNumbers[i] = byteChars.charCodeAt(i);
+        }
+        var blob = new Blob([new Uint8Array(byteNumbers)], { type: res.mimeType });
+        var url = URL.createObjectURL(blob);
+        var a = document.createElement('a');
+        a.href = url;
+        a.download = res.filename;
+        a.click();
+        showToast('Laporan PDF siap cetak berhasil diunduh.');
+      })
+      .catch(function (err) {
+        setButtonLoading(btn, false, '📄 Ekspor PDF');
+        showToast(err.message, 'error');
+      });
+  }
+
+  /* ============================================================================
+   * JADWAL, SHIFT & HARI LIBUR
+   * ========================================================================== */
+  function renderScheduleView() {
+    var d = APP.data;
+    var isAdmin = String(d.user.role).toLowerCase() === 'admin';
+
+    document.getElementById('shift-table-body').innerHTML = (d.shifts || []).map(function (s) {
+      return (
+        '<tr>' +
+        '<td><code>' + escapeHtml(s.id) + '</code></td>' +
+        '<td><strong>' + escapeHtml(s.nama_shift) + '</strong></td>' +
+        '<td>' + escapeHtml(s.jam_masuk) + '</td>' +
+        '<td>' + escapeHtml(s.jam_pulang) + '</td>' +
+        '<td>' + s.toleransi_menit + ' mnt</td>' +
+        '<td>' + s.istirahat_menit + ' mnt</td>' +
+        '<td>' + (String(s.lintas_hari).toUpperCase() === 'TRUE' ? '<span class="badge badge-info">Ya</span>' : 'Tidak') + '</td>' +
+        (isAdmin ? '<td><button class="btn btn-secondary btn-sm" onclick="openShiftModal(\'' + escapeHtml(s.id) + '\')">Edit</button></td>' : '') +
+        '</tr>'
+      );
+    }).join('');
+
+    if (isAdmin) {
+      var assignShift = document.getElementById('assign-shift');
+      assignShift.innerHTML = (d.shifts || []).map(function (s) {
+        return '<option value="' + escapeHtml(s.id) + '">' + escapeHtml(s.nama_shift) + ' (' + s.jam_masuk + '-' + s.jam_pulang + ')</option>';
+      }).join('');
+      populateAssignTargetValues();
+    }
+
+    document.getElementById('holiday-table-body').innerHTML = (d.holidays || []).map(function (h) {
+      return (
+        '<tr>' +
+        '<td><strong>' + formatDisplayDate(h.tanggal) + '</strong></td>' +
+        '<td>' + escapeHtml(h.nama_libur) + '</td>' +
+        '<td>' + escapeHtml(h.keterangan) + '</td>' +
+        (isAdmin ? '<td><button class="btn btn-danger btn-sm" onclick="doDeleteHoliday(\'' + escapeHtml(h.id) + '\')">Hapus</button></td>' : '') +
+        '</tr>'
+      );
+    }).join('');
+  }
+
+  function populateAssignTargetValues() {
+    if (!APP.data) return;
+    var type = document.getElementById('assign-type').value;
+    var sel = document.getElementById('assign-target');
+    if (type === 'divisi') {
+      var divs = [];
+      APP.data.employees.forEach(function (e) { if (e.divisi && divs.indexOf(e.divisi) === -1) divs.push(e.divisi); });
+      sel.innerHTML = divs.map(function (dv) { return '<option value="' + escapeHtml(dv) + '">' + escapeHtml(dv) + '</option>'; }).join('');
+    } else if (type === 'cabang') {
+      sel.innerHTML = APP.data.branches.map(function (b) { return '<option value="' + escapeHtml(b.id) + '">' + escapeHtml(b.nama_cabang) + '</option>'; }).join('');
+    } else {
+      sel.innerHTML = APP.data.employees.map(function (e) { return '<option value="' + escapeHtml(e.id) + '">' + escapeHtml(e.nama) + ' (' + escapeHtml(e.nik) + ')</option>'; }).join('');
+    }
+  }
+
+  function openShiftModal(shiftId) {
+    var sh = shiftId ? (APP.data.shifts || []).filter(function (s) { return s.id === shiftId; })[0] : null;
+    document.getElementById('modal-shift-title').textContent = sh ? 'Edit Shift Kerja' : 'Tambah Shift Kerja';
+    document.getElementById('sh-id').value = sh ? sh.id : '';
+    document.getElementById('sh-nama').value = sh ? sh.nama_shift : '';
+    document.getElementById('sh-masuk').value = sh ? sh.jam_masuk : '08:00';
+    document.getElementById('sh-pulang').value = sh ? sh.jam_pulang : '17:00';
+    document.getElementById('sh-toleransi').value = sh ? sh.toleransi_menit : 15;
+    document.getElementById('sh-istirahat').value = sh ? sh.istirahat_menit : 60;
+    document.getElementById('sh-lintas').checked = sh ? String(sh.lintas_hari).toUpperCase() === 'TRUE' : false;
+    document.getElementById('modal-shift').classList.remove('hidden');
+  }
+
+  function doSaveShift(e) {
+    e.preventDefault();
+    var payload = {
+      id: document.getElementById('sh-id').value,
+      nama_shift: document.getElementById('sh-nama').value.trim(),
+      jam_masuk: document.getElementById('sh-masuk').value,
+      jam_pulang: document.getElementById('sh-pulang').value,
+      toleransi_menit: document.getElementById('sh-toleransi').value,
+      istirahat_menit: document.getElementById('sh-istirahat').value,
+      lintas_hari: document.getElementById('sh-lintas').checked
+    };
+    callServer('saveShift', APP.token, payload)
+      .then(function (res) {
+        closeModal('modal-shift');
+        showToast(res.message);
+        refreshBootstrap();
+      })
+      .catch(function (err) { showToast(err.message, 'error'); });
+  }
+
+  function doAssignBulkShift() {
+    var type = document.getElementById('assign-type').value;
+    var val = document.getElementById('assign-target').value;
+    var shiftId = document.getElementById('assign-shift').value;
+    callServer('assignBulkShift', APP.token, type, val, shiftId)
+      .then(function (res) {
+        showToast(res.message);
+        refreshBootstrap();
+      })
+      .catch(function (err) { showToast(err.message, 'error'); });
+  }
+
+  function doAddHoliday(e) {
+    e.preventDefault();
+    var payload = {
+      tanggal: document.getElementById('lib-tanggal').value,
+      nama_libur: document.getElementById('lib-nama').value.trim(),
+      keterangan: document.getElementById('lib-ket').value.trim() || 'Libur Nasional'
+    };
+    callServer('saveHoliday', APP.token, payload)
+      .then(function (res) {
+        showToast(res.message);
+        e.target.reset();
+        refreshBootstrap();
+      })
+      .catch(function (err) { showToast(err.message, 'error'); });
+  }
+
+  function doDeleteHoliday(id) {
+    if (!confirm('Hapus hari libur ini?')) return;
+    callServer('deleteHoliday', APP.token, id)
+      .then(function (res) { showToast(res.message); refreshBootstrap(); })
+      .catch(function (err) { showToast(err.message, 'error'); });
+  }
+
+  /* ============================================================================
+   * MASTER KARYAWAN (MEMBERS)
+   * ========================================================================== */
+  function renderMembersView() {
+    var d = APP.data;
+    var isAdmin = String(d.user.role).toLowerCase() === 'admin';
+    var q = APP.searchQuery;
+    var rows = (d.employees || []).filter(function (e) {
+      if (!q) return true;
+      return (e.nama + ' ' + e.nik + ' ' + e.jabatan + ' ' + e.divisi).toLowerCase().indexOf(q) !== -1;
+    });
+
+    var tbody = document.getElementById('members-table-body');
+    tbody.innerHTML = rows.map(function (e) {
+      var br = (d.branches || []).filter(function (b) { return b.id === e.cabang_id; })[0];
+      var sh = (d.shifts || []).filter(function (s) { return s.id === e.shift_id; })[0];
+      var actions = isAdmin
+        ? '<button class="btn btn-secondary btn-sm" onclick="openEmpDetailModal(\'' + escapeHtml(e.id) + '\')">Detail</button> ' +
+        '<button class="btn btn-secondary btn-sm" onclick="openEmployeeModal(\'' + escapeHtml(e.id) + '\')">Edit</button> ' +
+        (e.device_id ? '<button class="btn btn-amber btn-sm" onclick="doResetDevice(\'' + escapeHtml(e.id) + '\')">Reset HP</button>' : '')
+        : (e.id === d.user.id ? '<button class="btn btn-secondary btn-sm" onclick="openEmpDetailModal(\'' + escapeHtml(e.id) + '\')">Profil</button>' : '-');
+
+      return (
+        '<tr>' +
+        '<td>' +
+        '<div style="display:flex;align-items:center;gap:10px;">' +
+        '<div class="avatar-sm">' + getInitials(e.nama) + '</div>' +
+        '<div><strong>' + escapeHtml(e.nama) + '</strong><div style="font-size:11.5px;color:var(--text-secondary);">' + escapeHtml(e.nik) + ' • ' + escapeHtml(e.email) + '</div></div>' +
+        '</div>' +
+        '</td>' +
+        '<td>' + escapeHtml(e.jabatan) + '<div style="font-size:11.5px;color:var(--text-secondary);">' + escapeHtml(e.divisi) + '</div></td>' +
+        '<td>' + escapeHtml(br ? br.nama_cabang : '-') + '<div style="font-size:11.5px;color:var(--text-secondary);">' + escapeHtml(sh ? sh.nama_shift : '-') + '</div></td>' +
+        '<td>' + escapeHtml(e.status_kontrak) + ' / <strong>' + escapeHtml(e.role) + '</strong></td>' +
+        '<td>' + escapeHtml(e.kuota_cuti) + ' hr</td>' +
+        '<td><span class="badge ' + (e.status_aktif === 'Aktif' ? 'badge-mint' : 'badge-danger') + '">' + escapeHtml(e.status_aktif) + '</span></td>' +
+        '<td style="white-space:nowrap;">' + actions + '</td>' +
+        '</tr>'
+      );
+    }).join('');
+  }
+
+  function openEmployeeModal(empId) {
+    var d = APP.data;
+    document.getElementById('emp-cabang').innerHTML = d.branches.map(function (b) {
+      return '<option value="' + escapeHtml(b.id) + '">' + escapeHtml(b.nama_cabang) + '</option>';
+    }).join('');
+    document.getElementById('emp-shift').innerHTML = d.shifts.map(function (s) {
+      return '<option value="' + escapeHtml(s.id) + '">' + escapeHtml(s.nama_shift) + '</option>';
+    }).join('');
+
+    var emp = empId ? d.employees.filter(function (e) { return e.id === empId; })[0] : null;
+    document.getElementById('modal-emp-title').textContent = emp ? 'Edit Profil Karyawan' : 'Tambah Karyawan Baru';
+    document.getElementById('emp-id').value = emp ? emp.id : '';
+    document.getElementById('emp-nik').value = emp ? emp.nik : '';
+    document.getElementById('emp-nama').value = emp ? emp.nama : '';
+    document.getElementById('emp-email').value = emp ? emp.email : '';
+    document.getElementById('emp-telepon').value = emp ? emp.telepon : '';
+    document.getElementById('emp-jabatan').value = emp ? emp.jabatan : '';
+    document.getElementById('emp-divisi').value = emp ? emp.divisi : '';
+    if (emp) {
+      document.getElementById('emp-cabang').value = emp.cabang_id;
+      document.getElementById('emp-shift').value = emp.shift_id;
+    }
+    document.getElementById('emp-kontrak').value = emp ? emp.status_kontrak : 'Tetap';
+    document.getElementById('emp-role').value = emp ? emp.role : 'Karyawan';
+    document.getElementById('emp-cuti').value = emp ? emp.kuota_cuti : 12;
+    document.getElementById('emp-aktif').value = emp ? emp.status_aktif : 'Aktif';
+    document.getElementById('emp-pin').value = '';
+    document.getElementById('modal-employee').classList.remove('hidden');
+  }
+
+  function doSaveEmployee(e) {
+    e.preventDefault();
+    var payload = {
+      id: document.getElementById('emp-id').value,
+      nik: document.getElementById('emp-nik').value.trim(),
+      nama: document.getElementById('emp-nama').value.trim(),
+      email: document.getElementById('emp-email').value.trim(),
+      telepon: document.getElementById('emp-telepon').value.trim(),
+      jabatan: document.getElementById('emp-jabatan').value.trim(),
+      divisi: document.getElementById('emp-divisi').value.trim(),
+      cabang_id: document.getElementById('emp-cabang').value,
+      shift_id: document.getElementById('emp-shift').value,
+      status_kontrak: document.getElementById('emp-kontrak').value,
+      role: document.getElementById('emp-role').value,
+      kuota_cuti: document.getElementById('emp-cuti').value,
+      status_aktif: document.getElementById('emp-aktif').value,
+      pin: document.getElementById('emp-pin').value.trim()
+    };
+    callServer('saveEmployee', APP.token, payload)
+      .then(function (res) {
+        closeModal('modal-employee');
+        showToast(res.message);
+        refreshBootstrap();
+      })
+      .catch(function (err) { showToast(err.message, 'error'); });
+  }
+
+  function doResetDevice(empId) {
+    if (!confirm('Reset Device Binding karyawan ini agar dapat login dari HP baru?')) return;
+    callServer('resetEmployeeDevice', APP.token, empId)
+      .then(function (res) { showToast(res.message); refreshBootstrap(); })
+      .catch(function (err) { showToast(err.message, 'error'); });
+  }
+
+  function openEmpDetailModal(empId) {
+    var body = document.getElementById('modal-emp-detail-body');
+    body.innerHTML = '<div style="padding:30px;text-align:center;"><span class="spinner"></span> Memuat detail karyawan...</div>';
+    document.getElementById('modal-emp-detail').classList.remove('hidden');
+
+    callServer('getEmployeeDetail', APP.token, empId)
+      .then(function (res) {
+        var emp = res.employee;
+        var st = res.stats;
+        var histHtml = (res.history || []).slice(0, 6).map(function (a) {
+          return (
+            '<div class="history-card">' +
+            '<div class="history-card-top"><div class="history-date">🕒 ' + formatDisplayDate(a.tanggal) + '</div>' + statusBadgeHtml(a.status) + '</div>' +
+            '<div class="history-times">' +
+            '<div><div class="meta-label">Check In</div><div class="history-time-val">' + escapeHtml(a.jam_masuk || '--:--') + '</div></div>' +
+            '<div><div class="meta-label">Check Out</div><div class="history-time-val">' + escapeHtml(a.jam_pulang || '--:--') + '</div></div>' +
+            '</div>' +
+            '</div>'
+          );
+        }).join('') || '<div class="empty-state" style="grid-column:1/-1;">Belum ada riwayat absensi.</div>';
+
+        body.innerHTML =
+          '<div class="emp-hero">' +
+          '<div class="avatar-lg">' + getInitials(emp.nama) + '</div>' +
+          '<div class="emp-meta-block">' +
+          '<div class="emp-hero-name">' + escapeHtml(emp.nama) + ' <span class="badge badge-mint">' + escapeHtml(emp.role) + '</span></div>' +
+          '<div class="emp-meta-grid">' +
+          '<div><div class="meta-label">Role</div><div class="meta-val">' + escapeHtml(emp.jabatan) + '</div></div>' +
+          '<div><div class="meta-label">Phone Number</div><div class="meta-val">' + escapeHtml(emp.telepon || '-') + '</div></div>' +
+          '<div><div class="meta-label">Email Address</div><div class="meta-val">' + escapeHtml(emp.email) + '</div></div>' +
+          '</div>' +
+          '</div>' +
+          '</div>' +
+          '<div class="stats-grid-4" style="margin-bottom:18px;">' +
+          '<div class="stat-subcard"><div class="stat-icon-circle mint">⇥</div><div><div class="stat-value">' + st.totalAttendance + '</div><div class="stat-label">Total Attendance</div></div></div>' +
+          '<div class="stat-subcard"><div class="stat-icon-circle">↗</div><div><div class="stat-value">' + st.avgCheckIn + '</div><div class="stat-label">Avg Check In</div></div></div>' +
+          '<div class="stat-subcard"><div class="stat-icon-circle">↙</div><div><div class="stat-value">' + st.avgCheckOut + '</div><div class="stat-label">Avg Check Out</div></div></div>' +
+          '<div class="stat-subcard"><div class="stat-icon-circle amber">★</div><div><div class="stat-value">' + st.kuotaCuti + ' Hari</div><div class="stat-label">Sisa Kuota Cuti</div></div></div>' +
+          '</div>' +
+          '<div class="section-title" style="margin-bottom:12px;"><span class="mint-bar"></span><span>Attendance History</span></div>' +
+          '<div class="history-grid" style="grid-template-columns:repeat(auto-fit, minmax(210px, 1fr));">' + histHtml + '</div>';
+      })
+      .catch(function (err) {
+        body.innerHTML = '<div class="empty-state">' + escapeHtml(err.message) + '</div>';
+      });
+  }
+
+  /* ============================================================================
+   * PENGAJUAN IZIN, SAKIT, CUTI & LEMBUR
+   * ========================================================================== */
+  function toggleOvertimeInput() {
+    var jenis = document.getElementById('req-jenis').value;
+    document.getElementById('req-lembur-wrap').style.display = jenis === 'Lembur' ? 'block' : 'none';
+  }
+
+  function doSubmitRequest(e) {
+    e.preventDefault();
+    var btn = document.getElementById('req-submit-btn');
+    var fileInput = document.getElementById('req-file');
+    var file = fileInput.files[0];
+
+    function sendPayload(base64Str, fileName) {
+      setButtonLoading(btn, true);
+      var payload = {
+        jenis: document.getElementById('req-jenis').value,
+        tanggal_mulai: document.getElementById('req-mulai').value,
+        tanggal_selesai: document.getElementById('req-selesai').value,
+        jam_lembur: document.getElementById('req-jam-lembur').value || 0,
+        alasan: document.getElementById('req-alasan').value.trim(),
+        lampiranBase64: base64Str || '',
+        lampiranName: fileName || '',
+        deviceInfo: getDeviceInfo()
+      };
+      callServer('submitRequest', APP.token, payload)
+        .then(function (res) {
+          setButtonLoading(btn, false, 'Kirim Pengajuan');
+          showToast(res.message);
+          document.getElementById('req-alasan').value = '';
+          fileInput.value = '';
+          refreshBootstrap();
+        })
+        .catch(function (err) {
+          setButtonLoading(btn, false, 'Kirim Pengajuan');
+          showToast(err.message, 'error');
+        });
+    }
+
+    if (file) {
+      if (file.size > 3 * 1024 * 1024) {
+        showToast('Ukuran file lampiran maksimal 3 MB.', 'warning');
+        return;
+      }
+      var reader = new FileReader();
+      reader.onload = function (ev) { sendPayload(ev.target.result, file.name); };
+      reader.readAsDataURL(file);
+    } else {
+      sendPayload('', '');
+    }
+  }
+
+  function renderRequestsView() {
+    var d = APP.data;
+    var isAdmin = String(d.user.role).toLowerCase() === 'admin';
+    document.getElementById('req-sisa-cuti').textContent = d.user.kuota_cuti;
+
+    var q = APP.searchQuery;
+    var rows = (d.requests || []).filter(function (r) {
+      if (!q) return true;
+      return (r.nama + ' ' + r.jenis + ' ' + r.alasan + ' ' + r.status).toLowerCase().indexOf(q) !== -1;
+    });
+
+    var tbody = document.getElementById('requests-table-body');
+    if (!rows.length) {
+      tbody.innerHTML = '<tr><td colspan="7" style="text-align:center;color:var(--text-secondary);">Belum ada pengajuan.</td></tr>';
+      return;
+    }
+
+    tbody.innerHTML = rows.map(function (r) {
+      var dur = r.jenis === 'Lembur' ? r.jam_lembur + ' jam' : r.jumlah_hari + ' hari';
+      var lampiran = r.lampiran_url ? '<div><a href="' + escapeHtml(r.lampiran_url) + '" target="_blank">📎 Lihat Lampiran</a></div>' : '';
+      var noteAdmin = r.catatan_admin ? '<div style="font-size:11px;color:var(--mint);">Catatan HRD: ' + escapeHtml(r.catatan_admin) + '</div>' : '';
+      var approvalCol = '';
+      if (isAdmin) {
+        approvalCol = r.status === 'Pending'
+          ? '<button class="btn btn-primary btn-sm" onclick="doProcessRequest(\'' + escapeHtml(r.id) + '\', \'Disetujui\')">✓ Setujui</button> ' +
+          '<button class="btn btn-danger btn-sm" onclick="doProcessRequest(\'' + escapeHtml(r.id) + '\', \'Ditolak\')">✕ Tolak</button>'
+          : '<span style="font-size:11.5px;color:var(--text-secondary);">Oleh ' + escapeHtml(r.diproses_oleh || '-') + '</span>';
+      }
+
+      return (
+        '<tr>' +
+        '<td>' + formatDisplayDate(r.tanggal_mulai) + (r.tanggal_selesai !== r.tanggal_mulai ? '<div style="font-size:11px;color:var(--text-secondary);">s/d ' + formatDisplayDate(r.tanggal_selesai) + '</div>' : '') + '</td>' +
+        '<td><strong>' + escapeHtml(r.nama) + '</strong><div style="font-size:11px;color:var(--text-secondary);">' + escapeHtml(r.nik) + '</div></td>' +
+        '<td><span class="badge badge-info">' + escapeHtml(r.jenis) + '</span></td>' +
+        '<td><strong>' + escapeHtml(dur) + '</strong></td>' +
+        '<td>' + escapeHtml(r.alasan) + lampiran + noteAdmin + '</td>' +
+        '<td>' + statusBadgeHtml(r.status) + '</td>' +
+        (isAdmin ? '<td style="white-space:nowrap;">' + approvalCol + '</td>' : '') +
+        '</tr>'
+      );
+    }).join('');
+  }
+
+  function doProcessRequest(reqId, decision) {
+    var note = prompt('Catatan admin untuk keputusan "' + decision + '" (opsional):', '') || '';
+    callServer('processRequest', APP.token, reqId, decision, note)
+      .then(function (res) { showToast(res.message); refreshBootstrap(); })
+      .catch(function (err) { showToast(err.message, 'error'); });
+  }
+
+  /* ============================================================================
+   * NOTIFICATIONS, SETTINGS, CABANG & AUDIT TRAIL
+   * ========================================================================== */
+  function renderNotificationsView() {
+    var list = APP.data.notifications || [];
+    var container = document.getElementById('notifications-list');
+    if (!list.length) {
+      container.innerHTML = '<div class="empty-state">Tidak ada notifikasi saat ini.</div>';
+      return;
+    }
+    container.innerHTML = list.map(function (n) {
+      var isRead = String(n.dibaca).toUpperCase() === 'TRUE';
+      var borderCol = n.tipe === 'success' ? 'var(--mint)' : (n.tipe === 'danger' ? 'var(--danger)' : (n.tipe === 'warning' ? 'var(--amber)' : 'var(--info)'));
+      return (
+        '<div style="background:var(--bg-subcard);border:1px solid var(--border);border-left:4px solid ' + borderCol + ';border-radius:12px;padding:14px 16px;margin-bottom:10px;opacity:' + (isRead ? '0.72' : '1') + ';">' +
+        '<div style="display:flex;justify-content:space-between;gap:8px;margin-bottom:4px;">' +
+        '<strong>' + escapeHtml(n.judul) + (!isRead ? ' <span class="badge badge-mint">Baru</span>' : '') + '</strong>' +
+        '<span style="font-size:11.5px;color:var(--text-secondary);">' + escapeHtml(n.created_at) + '</span>' +
+        '</div>' +
+        '<div style="font-size:13px;color:var(--text-secondary);">' + escapeHtml(n.pesan) + '</div>' +
+        '</div>'
+      );
+    }).join('');
+  }
+
+  function doMarkNotificationsRead() {
+    callServer('markNotificationsRead', APP.token)
+      .then(function () { showToast('Semua notifikasi ditandai sudah dibaca.'); refreshBootstrap(); })
+      .catch(function (err) { showToast(err.message, 'error'); });
+  }
+
+  function renderSettingsView() {
+    var d = APP.data;
+    if (String(d.user.role).toLowerCase() !== 'admin') return;
+    var s = d.settings || {};
+    document.getElementById('set-company').value = s.company_name || '';
+    document.getElementById('set-max-acc').value = s.max_gps_accuracy_m || '150';
+    document.getElementById('set-geofence').value = s.enforce_geofence || 'true';
+    document.getElementById('set-selfie').value = s.enforce_selfie || 'true';
+    document.getElementById('set-device').value = s.enforce_device_binding || 'false';
+    document.getElementById('set-rem-in').value = s.reminder_masuk || '07:45';
+    document.getElementById('set-rem-out').value = s.reminder_pulang || '17:00';
+
+    document.getElementById('branch-table-body').innerHTML = (d.branches || []).map(function (b) {
+      return (
+        '<tr>' +
+        '<td><code>' + escapeHtml(b.id) + '</code></td>' +
+        '<td><strong>' + escapeHtml(b.nama_cabang) + '</strong></td>' +
+        '<td>' + escapeHtml(b.alamat) + '</td>' +
+        '<td><code>' + b.latitude + ', ' + b.longitude + '</code></td>' +
+        '<td>' + b.radius_meter + ' m</td>' +
+        '<td style="white-space:nowrap;">' +
+        '<button class="btn btn-secondary btn-sm" onclick="openBranchModal(\'' + escapeHtml(b.id) + '\')">Edit</button> ' +
+        '<button class="btn btn-danger btn-sm" onclick="doDeleteBranch(\'' + escapeHtml(b.id) + '\')">Hapus</button>' +
+        '</td>' +
+        '</tr>'
+      );
+    }).join('');
+  }
+
+  function doChangePin(e) {
+    e.preventDefault();
+    var oldPin = document.getElementById('pin-old').value.trim();
+    var newPin = document.getElementById('pin-new').value.trim();
+    callServer('changeMyPin', APP.token, oldPin, newPin)
+      .then(function (res) { showToast(res.message); e.target.reset(); })
+      .catch(function (err) { showToast(err.message, 'error'); });
+  }
+
+  function doSaveSettings(e) {
+    e.preventDefault();
+    var updates = {
+      company_name: document.getElementById('set-company').value.trim(),
+      max_gps_accuracy_m: document.getElementById('set-max-acc').value,
+      enforce_geofence: document.getElementById('set-geofence').value,
+      enforce_selfie: document.getElementById('set-selfie').value,
+      enforce_device_binding: document.getElementById('set-device').value,
+      reminder_masuk: document.getElementById('set-rem-in').value,
+      reminder_pulang: document.getElementById('set-rem-out').value
+    };
+    callServer('saveSettings', APP.token, updates)
+      .then(function (res) { showToast(res.message); refreshBootstrap(); })
+      .catch(function (err) { showToast(err.message, 'error'); });
+  }
+
+  function openBranchModal(branchId) {
+    var br = branchId ? (APP.data.branches || []).filter(function (b) { return b.id === branchId; })[0] : null;
+    document.getElementById('modal-branch-title').textContent = br ? 'Edit Cabang Kantor' : 'Tambah Cabang Kantor';
+    document.getElementById('br-id').value = br ? br.id : '';
+    document.getElementById('br-nama').value = br ? br.nama_cabang : '';
+    document.getElementById('br-alamat').value = br ? br.alamat : '';
+    document.getElementById('br-lat').value = br ? br.latitude : '';
+    document.getElementById('br-lng').value = br ? br.longitude : '';
+    document.getElementById('br-radius').value = br ? br.radius_meter : 150;
+    document.getElementById('modal-branch').classList.remove('hidden');
+  }
+
+  function fillBranchWithCurrentGps() {
+    if (!navigator.geolocation) {
+      showToast('Browser tidak mendukung GPS.', 'error');
+      return;
+    }
+    navigator.geolocation.getCurrentPosition(function (pos) {
+      document.getElementById('br-lat').value = pos.coords.latitude.toFixed(6);
+      document.getElementById('br-lng').value = pos.coords.longitude.toFixed(6);
+      showToast('Koordinat GPS Anda saat ini berhasil diisi!');
+    }, function (err) {
+      showToast('Gagal mengambil lokasi: ' + err.message, 'error');
+    }, { enableHighAccuracy: true });
+  }
+
+  function doSaveBranch(e) {
+    e.preventDefault();
+    var payload = {
+      id: document.getElementById('br-id').value,
+      nama_cabang: document.getElementById('br-nama').value.trim(),
+      alamat: document.getElementById('br-alamat').value.trim(),
+      latitude: document.getElementById('br-lat').value,
+      longitude: document.getElementById('br-lng').value,
+      radius_meter: document.getElementById('br-radius').value
+    };
+    callServer('saveBranch', APP.token, payload)
+      .then(function (res) { closeModal('modal-branch'); showToast(res.message); refreshBootstrap(); })
+      .catch(function (err) { showToast(err.message, 'error'); });
+  }
+
+  function doDeleteBranch(id) {
+    if (!confirm('Hapus cabang kantor ini?')) return;
+    callServer('deleteBranch', APP.token, id)
+      .then(function (res) { showToast(res.message); refreshBootstrap(); })
+      .catch(function (err) { showToast(err.message, 'error'); });
+  }
+
+  function renderAuditView() {
+    if (String(APP.data.user.role).toLowerCase() !== 'admin') return;
+    var q = APP.searchQuery;
+    var rows = (APP.data.auditLogs || []).filter(function (l) {
+      if (!q) return true;
+      return (l.actor_nama + ' ' + l.aksi + ' ' + l.modul + ' ' + l.detail).toLowerCase().indexOf(q) !== -1;
+    });
+    document.getElementById('audit-table-body').innerHTML = rows.map(function (l) {
+      return (
+        '<tr>' +
+        '<td style="white-space:nowrap;font-size:12px;">' + escapeHtml(l.timestamp) + '</td>' +
+        '<td><strong>' + escapeHtml(l.actor_nama) + '</strong></td>' +
+        '<td><span class="badge badge-muted">' + escapeHtml(l.aksi) + '</span></td>' +
+        '<td>' + escapeHtml(l.modul) + '</td>' +
+        '<td>' + escapeHtml(l.detail) + '</td>' +
+        '<td style="font-size:11.5px;color:var(--text-secondary);">' + escapeHtml(l.device_info) + '</td>' +
+        '</tr>'
+      );
+    }).join('');
+  }
+
+  function closeModal(id) {
+    document.getElementById(id).classList.add('hidden');
+  }
+</script>
